@@ -1654,6 +1654,82 @@ pub(super) fn reset_keyboard_composition() {
     });
 }
 
+/// Whether a software keyboard is up for the focused input (not hidden by back).
+pub(super) fn keyboard_shown() -> bool {
+    SHOWN_KEYBOARD.lock().expect("poisoned").is_some()
+}
+
+/// Tell the proxy EditText the focused field's real text and
+/// selection (UTF-16), answering IME report `seq` (see `GpuiInputActivity.gpuiSyncState`).
+pub(super) fn sync_keyboard_state(
+    session: u64,
+    seq: i32,
+    text: &str,
+    selection: std::ops::Range<usize>,
+) {
+    let _ = with_env(|env| {
+        let activity = activity(env)?;
+        let jtext = env.new_string(text).map_err(|e| e.to_string())?;
+        let result = env.call_method(
+            &activity,
+            jni::jni_str!("gpuiSyncState"),
+            jni::jni_sig!("(JILjava/lang/String;II)V"),
+            &[
+                JValue::Long(session as i64),
+                JValue::Int(seq),
+                JValue::Object(&jtext),
+                JValue::Int(selection.start.min(i32::MAX as usize) as i32),
+                JValue::Int(selection.end.min(i32::MAX as usize) as i32),
+            ],
+        );
+        env.exception_clear();
+        result.map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// The proxy EditText's state after an IME batch.
+///
+/// # Safety
+/// Called by JNI with valid Java strings and a JNI call frame.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeImeSync(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    session: i64,
+    seq: i32,
+    base: *mut c_void,
+    text: *mut c_void,
+    sel_start: i32,
+    sel_end: i32,
+    comp_start: i32,
+    comp_end: i32,
+) {
+    let _ = with_env(|env| {
+        let base = unsafe { JObject::from_raw(env, base as jni::sys::jobject) };
+        let text = unsafe { JObject::from_raw(env, text as jni::sys::jobject) };
+        let (sel_start, sel_end) = (sel_start.max(0) as usize, sel_end.max(0) as usize);
+        let composing = (comp_start >= 0 && comp_end > comp_start)
+            .then(|| comp_start as usize..comp_end as usize);
+        super::text_input::enqueue(super::text_input::ImeEvent {
+            session: session as u64,
+            kind: super::text_input::KIND_SYNC,
+            text: String::new(),
+            start: 0,
+            end: 0,
+            sync: Some(super::text_input::ImeSync {
+                seq,
+                base: get_string(env, &base),
+                text: get_string(env, &text),
+                selection: sel_start.min(sel_end)..sel_start.max(sel_end),
+                composing,
+            }),
+        });
+        Ok(())
+    });
+}
+
 /// Receive Java InputConnection updates without touching GPUI on the UI thread.
 ///
 /// # Safety
@@ -1676,6 +1752,7 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeIme(
             text: get_string(env, &text),
             start: start.max(0) as usize,
             end: end.max(0) as usize,
+            sync: None,
         });
         Ok(())
     });
