@@ -761,6 +761,7 @@ pub fn ime_event(session: u64, kind: i32, text: String, start: usize, end: usize
         text,
         start,
         end,
+        sync: None,
     });
 }
 
