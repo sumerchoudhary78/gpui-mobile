@@ -16,8 +16,9 @@ static SESSION: AtomicU64 = AtomicU64::new(0);
 static COMPOSING: AtomicBool = AtomicBool::new(false);
 static EVENTS: Mutex<VecDeque<ImeEvent>> = Mutex::new(VecDeque::new());
 /// What the Java proxy EditText holds, as far as we know —
-/// its last report, or the state we last pushed to it. `None` right after a new session
-/// (the proxy starts empty), so the field's text gets pushed on the next frame.
+/// its last report, or the state we last pushed to it. `None` right after a new session:
+/// Java starts commit-only (kinds 0-3) and switches to mirroring on our first push, which
+/// only happens for a field whose text can be read.
 static MIRROR: Mutex<Option<Mirror>> = Mutex::new(None);
 
 /// `GpuiInputActivity.nativeImeSync`: the proxy's full state after an IME batch.
@@ -150,7 +151,6 @@ pub(super) fn drain(
             *current = Some(handler);
         }
     }
-    reconcile(slot);
 }
 
 /// The focused field's whole text and selection (UTF-16), as GPUI's input handler sees it.
@@ -174,20 +174,18 @@ fn record_mirror(session: u64, sync: &ImeSync) {
 ///
 /// Normally the field still holds the proxy's `base`, so the edit is the exact UTF-16
 /// difference `base → text`, and the proxy's composing span becomes the field's marked
-/// text. If the field changed meanwhile (programmatic edit, input it rejected), only the
-/// inserted text is replayed at the field's cursor — what the pre-mirror protocol did —
-/// and [`reconcile`] then resyncs the proxy from the field.
+/// text. If the field changed meanwhile (programmatic edit, input it rejected) or cannot
+/// be read, only the inserted text is replayed at the field's cursor, and [`reconcile`]
+/// then resyncs the proxy from a readable field.
 fn apply_sync(handler: &mut PlatformInputHandler, sync: &ImeSync) {
-    let Some((current, _)) = field_state(handler) else {
-        return;
-    };
+    let current = field_state(handler).map(|(text, _)| text);
     let base: Vec<u16> = sync.base.encode_utf16().collect();
     let new: Vec<u16> = sync.text.encode_utf16().collect();
     let (old_range, new_range) = utf16_diff(&base, &new);
     let replacement = String::from_utf16_lossy(&new[new_range.clone()]);
     let marked = handler.marked_text_range();
 
-    if current != sync.base {
+    if current.as_ref() != Some(&sync.base) {
         if marked.is_some() {
             handler.unmark_text();
         }
@@ -259,7 +257,10 @@ fn set_selection(handler: &mut PlatformInputHandler, selection: &Range<usize>) {
 /// Push the field's state to the proxy when it differs from what the proxy holds: a new
 /// session (the proxy starts empty), another field focused, a tap moved the cursor, the
 /// field rejected or normalized input, or the app edited it.
-fn reconcile(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
+///
+/// Runs after each frame is drawn: drawing is what installs a newly focused field's handler,
+/// and GPUI does not restart the keyboard when focus moves straight between two fields.
+pub(super) fn reconcile(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
     if !super::jni::keyboard_shown() || !EVENTS.lock().is_empty() {
         return;
     }
@@ -268,10 +269,21 @@ fn reconcile(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
     };
     let session = SESSION.load(Ordering::Acquire);
     let mut push = None;
-    if let Some((text, selection)) = field_state(&mut handler) {
+    let state = field_state(&mut handler);
+    // Java is mirroring the previous field and this one cannot be read: it would send edits
+    // against the old text. Start a new session, which is commit-only again.
+    let stale_mirror = state.is_none()
+        && MIRROR
+            .lock()
+            .as_ref()
+            .is_some_and(|mirror| mirror.session == session);
+    if let Some((text, selection)) = state {
         let mut mirror = MIRROR.lock();
         let known = mirror.as_ref().filter(|mirror| mirror.session == session);
-        if known.is_none_or(|mirror| mirror.text != text || mirror.selection != selection) {
+        // A first push mid-word would unmark the field while Java is still sending that
+        // word as commit-only updates, duplicating it. Wait for the commit.
+        let mid_word = known.is_none() && COMPOSING.load(Ordering::Acquire);
+        if !mid_word && known.is_none_or(|mirror| mirror.text != text || mirror.selection != selection) {
             let seq = known.map_or(0, |mirror| mirror.seq);
             *mirror = Some(Mirror {
                 session,
@@ -295,6 +307,9 @@ fn reconcile(slot: &Rc<RefCell<Option<PlatformInputHandler>>>) {
     }
     if let Some((seq, text, selection)) = push {
         super::jni::sync_keyboard_state(session, seq, &text, selection);
+    }
+    if stale_mirror {
+        super::jni::reset_keyboard_composition();
     }
 }
 
