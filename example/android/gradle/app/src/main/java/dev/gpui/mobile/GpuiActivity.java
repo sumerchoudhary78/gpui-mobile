@@ -35,8 +35,33 @@ public class GpuiActivity extends GpuiInputActivity {
     /** Whether the native .so has been loaded via System.loadLibrary. */
     private static volatile boolean sNativeLibLoaded = false;
 
+    /** LOCAL PATCH: set once the first GpuiActivity of this process is created. */
+    private static volatile boolean sCreatedInThisProcess = false;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // LOCAL PATCH: GPUI can only start once per process — a second
+        // android_main panics with "must construct App on main thread" and leaves a dead
+        // screen. If Android re-creates this activity while the process survives (config
+        // change we don't handle, "Don't keep activities", memory pressure), restart the
+        // process instead: the system relaunches the top activity in a fresh process. In-memory
+        // state is lost, so the app must restore anything it needs (such as a login) from storage.
+        if (sCreatedInThisProcess) {
+            android.util.Log.w("GpuiActivity", "activity re-created in a live process; restarting");
+            super.onCreate(null);
+            android.content.Intent relaunch = getPackageManager()
+                    .getLaunchIntentForPackage(getPackageName());
+            if (relaunch != null) {
+                relaunch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                startActivity(relaunch);
+            }
+            finish();
+            android.os.Process.killProcess(android.os.Process.myPid());
+            return;
+        }
+        sCreatedInThisProcess = true;
+
         // Install the splash screen BEFORE calling super.onCreate().
         // This is required by the AndroidX SplashScreen API.
         SplashScreen splash = SplashScreen.installSplashScreen(this);

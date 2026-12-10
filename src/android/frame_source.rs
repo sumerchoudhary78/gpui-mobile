@@ -89,6 +89,7 @@ static OFF_THREAD_DEMAND: AtomicBool = AtomicBool::new(false);
 /// (`android-activity`'s native thread, or the host render thread after
 /// `ALooper_prepare`). Idempotent; spawns the vsync thread on first use.
 pub(crate) fn install() {
+    promote_render_thread();
     // SAFETY: plain query of the calling thread's looper.
     let looper = unsafe { ndk_sys::ALooper_forThread() };
     MAIN_LOOPER.store(looper, Ordering::Release);
@@ -112,6 +113,58 @@ pub(crate) fn install() {
         };
         *slot.borrow_mut() = Some(pacer);
     });
+}
+
+/// LOCAL PATCH: give the loop thread — which lays out, paints and
+/// submits every frame — the treatment Android gives a Java app's UI thread and
+/// RenderThread. A native thread is invisible to the framework's touch boost, so the
+/// scheduler kept it at default priority on the slow cores, where a frame's CPU work
+/// alone overran the 16.7 ms budget.
+///
+/// - Priority `THREAD_PRIORITY_URGENT_DISPLAY` (nice -8), as the system's RenderThread.
+/// - Affinity to the cores with the highest maximum clock (the "big" cluster), read
+///   from cpufreq so no SoC layout is hard-coded. Skipped when every core is alike.
+///
+/// Both are best-effort: a refusal is logged and the thread keeps its defaults.
+fn promote_render_thread() {
+    // SAFETY: plain syscalls on the calling thread.
+    unsafe {
+        let tid = libc::gettid();
+        if libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, -8) != 0 {
+            log::warn!("frame_source: setpriority failed: {}", std::io::Error::last_os_error());
+        }
+    }
+    let max_freq = |cpu: usize| -> Option<u64> {
+        std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq"
+        ))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+    };
+    // Every present core, not `available_parallelism` (that honours the current mask).
+    let cpus = (0..64)
+        .take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
+        .count();
+    let freqs: Vec<(usize, u64)> = (0..cpus).filter_map(|c| Some((c, max_freq(c)?))).collect();
+    let Some(top) = freqs.iter().map(|&(_, f)| f).max() else { return };
+    let big: Vec<usize> = freqs.iter().filter(|&&(_, f)| f == top).map(|&(c, _)| c).collect();
+    if big.len() == freqs.len() {
+        return;
+    }
+    // SAFETY: `set` is a plain bitmask filled before the call.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &c in &big {
+            libc::CPU_SET(c, &mut set);
+        }
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            log::warn!("frame_source: sched_setaffinity failed: {}", std::io::Error::last_os_error());
+        } else {
+            log::info!("frame_source: render thread on cores {big:?} at nice -8");
+        }
+    }
 }
 
 /// Starts the vsync thread and waits until it reports whether it has a
