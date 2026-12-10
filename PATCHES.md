@@ -42,3 +42,26 @@ vsync before, 0-2 % after.
 
 - `GpuiActivity.java`: GPUI can only start once per process, so a re-created activity restarts
   the process instead of showing a dead screen. In-memory state is lost.
+
+## Mirroring: delete requests, unreadable fields, field switching
+
+- The Java proxy starts commit-only (upstream behaviour) and switches to mirroring on the first
+  state pushed from Rust, so a field whose text cannot be read still receives typing.
+- Backspace with nothing before the cursor is still delivered to the app.
+- The field is re-read after paint, and the proxy is reset when focus moves to another field.
+
+## Port to official GPUI 0.3.0
+
+- `Cargo.toml`: `gpui-pre` -> `gpui` 0.3.0, `gpui-pre-wgpu` -> `gpui_renderer_wgpu` 0.3.0. Needs
+  Rust 1.100. The `offscreen` feature no longer builds (it needed the patched renderer in
+  `vendor/`).
+- `src/android/window.rs`: `WgpuContext::new` takes a surface config; `FallbackAtlas` gained
+  `remove_where`, `texture_bytes` and `take_glyphs_invalidated`.
+- `src/android/platform.rs`: `RobotoFallback`. GPUI panics when neither a font nor anything in
+  its fallback list is installed, and Android has none of that list.
+- `src/android/platform.rs`: `flush_main_thread_tasks` no longer holds `state` while running
+  tasks. GPUI now opens the window from a task, which locked `state` again and hung on a black
+  screen.
+
+Only Android was built and tried. The iOS code and the example app have not been built against
+official GPUI.

@@ -1415,7 +1415,12 @@ impl AndroidWindow {
         // releases the window before the renderer creates its own surface.
         let surface = unsafe { instance.create_surface_unsafe(target) }
             .context("failed to create a probe surface")?;
-        gpui_wgpu::WgpuContext::new(instance, &surface, None)
+        let config = gpui_wgpu::WgpuSurfaceConfig {
+            size: gpui::size(gpui::DevicePixels(1), gpui::DevicePixels(1)),
+            transparent: false,
+            preferred_present_mode: None,
+        };
+        gpui_wgpu::WgpuContext::new(instance, &surface, &config, None)
     }
 }
 
@@ -2140,6 +2145,18 @@ impl FallbackAtlas {
 }
 
 impl PlatformAtlas for FallbackAtlas {
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        self.state.lock().tiles.retain(|key, _| !predicate(key));
+    }
+
+    fn texture_bytes(&self, _texture_id: gpui::AtlasTextureId) -> usize {
+        0
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        false
+    }
+
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
