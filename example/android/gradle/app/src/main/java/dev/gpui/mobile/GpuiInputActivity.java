@@ -24,7 +24,11 @@ import android.widget.EditText;
  * Keyboards read the text around the cursor to offer suggestions, next-word predictions and
  * Hindi transliteration; with an always-empty proxy they showed no suggestion strip at all.
  *
- * <p>Protocol (see src/android/text_input.rs):
+ * <p>A field starts in the commit-only protocol: each word is forwarded and the proxy cleared.
+ * It switches to mirroring on the first {@link #gpuiSyncState}, which Rust sends only once it
+ * has read the field. Fields whose text cannot be read stay commit-only.
+ *
+ * <p>Mirroring protocol (see src/android/text_input.rs):
  * <ul>
  *   <li>Java → Rust {@code nativeImeSync}: after each IME batch, the proxy's text before
  *       ({@code base}) and after the edit, its selection and composing span, tagged with a
@@ -88,10 +92,7 @@ public class GpuiInputActivity extends NativeActivity {
                 addContentView(input, new ViewGroup.LayoutParams(1, 1));
             }
             input.reset(session);
-            // AUTO_CORRECT + CAP_SENTENCES: the flags a normal text field sets; some
-            // keyboards (Samsung) only predict when they are present.
-            int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                    | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
+            int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
             switch (keyboardType) {
                 case 1: type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS; break;
                 case 2: type = InputType.TYPE_CLASS_PHONE; break;
@@ -100,6 +101,7 @@ public class GpuiInputActivity extends NativeActivity {
                 case 5: type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL; break;
             }
             input.setInputType(type);
+            input.plainText = keyboardType < 1 || keyboardType > 5;
             input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
             input.requestFocus();
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
@@ -142,6 +144,11 @@ public class GpuiInputActivity extends NativeActivity {
         /** The proxy state Rust was last told about (or that Rust pushed). */
         private String lastText = "";
         private int lastSelStart, lastSelEnd, lastCompStart = -1, lastCompEnd = -1;
+        /** Whether the proxy holds the field's text (see the class comment). */
+        private boolean mirrored;
+        /** Commit-only protocol: whether the field has marked text. */
+        private boolean marked;
+        private boolean plainText;
 
         InputProxy() {
             super(GpuiInputActivity.this);
@@ -156,6 +163,30 @@ public class GpuiInputActivity extends NativeActivity {
             });
         }
 
+        /** Nothing left to delete here, and no edit that Rust has not been told about. */
+        private boolean nothingBeforeCursor() {
+            Editable text = getText();
+            return !marked && lastSelStart == 0 && lastSelEnd == 0
+                    && Selection.getSelectionStart(text) <= 0 && Selection.getSelectionEnd(text) <= 0
+                    && lastText.contentEquals(text);
+        }
+
+        /**
+         * A backspace the proxy cannot express as an edit goes to the field as a delete
+         * request, so the app still sees it on an empty field or at the start of one.
+         */
+        private boolean forwardDelete(int kind, int before, int after) {
+            if (!nothingBeforeCursor()) return false;
+            if (getText().length() != 0 && (before <= 0 || after != 0)) return false;
+            nativeIme(session, kind, "", before, after);
+            return true;
+        }
+
+        @Override public boolean onKeyDown(int code, KeyEvent event) {
+            if (code == KeyEvent.KEYCODE_DEL && forwardDelete(3, 1, 0)) return true;
+            return super.onKeyDown(code, event);
+        }
+
         void reset(long nextSession) {
             depth++;
             getText().clear();
@@ -164,6 +195,11 @@ public class GpuiInputActivity extends NativeActivity {
             lastText = "";
             lastSelStart = lastSelEnd = 0;
             lastCompStart = lastCompEnd = -1;
+            if (mirrored && plainText) {
+                setInputType(getInputType() & ~(InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+                        | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
+            }
+            mirrored = marked = false;
             depth = 0;
         }
 
@@ -177,6 +213,17 @@ public class GpuiInputActivity extends NativeActivity {
             selEnd = Math.max(0, Math.min(selEnd, length));
             depth++;
             try {
+                if (!mirrored) {
+                    mirrored = true;
+                    marked = false;
+                    // Now that the keyboard can see the text. Some keyboards (Samsung) only
+                    // predict with these set; on an always-empty proxy they would capitalize
+                    // every word.
+                    if (plainText) {
+                        setInputType(getInputType() | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+                                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                    }
+                }
                 BaseInputConnection.removeComposingSpans(editable);
                 if (textChanged) editable.replace(0, editable.length(), text);
                 Selection.setSelection(editable, selStart, selEnd);
@@ -193,8 +240,28 @@ public class GpuiInputActivity extends NativeActivity {
             }
         }
 
+        private void forwardAndClear() {
+            Editable text = getText();
+            boolean composing = BaseInputConnection.getComposingSpanStart(text) >= 0;
+            if (composing || marked || text.length() > 0) {
+                nativeIme(session, composing ? 0 : 1, text.toString(),
+                        Math.max(0, Selection.getSelectionStart(text)),
+                        Math.max(0, Selection.getSelectionEnd(text)));
+                marked = composing;
+                if (!composing) {
+                    depth++;
+                    text.clear();
+                    depth--;
+                }
+            }
+        }
+
         private void endEdit() {
             if (--depth != 0) return;
+            if (!mirrored) {
+                forwardAndClear();
+                return;
+            }
             Editable editable = getText();
             String text = editable.toString();
             int selStart = Math.max(0, Selection.getSelectionStart(editable));
@@ -272,12 +339,14 @@ public class GpuiInputActivity extends NativeActivity {
                 }
                 @Override public boolean deleteSurroundingText(int before, int after) {
                     if (connectionSession != session) return false;
+                    if (forwardDelete(2, before, after)) return true;
                     depth++;
                     try { return super.deleteSurroundingText(before, after); }
                     finally { endEdit(); }
                 }
                 @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
                     if (connectionSession != session) return false;
+                    if (forwardDelete(3, before, after)) return true;
                     depth++;
                     try { return super.deleteSurroundingTextInCodePoints(before, after); }
                     finally { endEdit(); }
