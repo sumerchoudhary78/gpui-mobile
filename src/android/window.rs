@@ -132,7 +132,10 @@ type SetFrameRateWithChangeStrategyFn =
     unsafe extern "C" fn(*mut ndk_sys::ANativeWindow, f32, i8, i8) -> i32;
 
 const DEFAULT_FRAME_RATE_COMPATIBILITY: i8 = 0;
-const ONLY_IF_SEAMLESS: i8 = 0;
+/// `ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS`. LOCAL PATCH: upstream used
+/// `ONLY_IF_SEAMLESS` (0), which lets the display stay at 60 Hz whenever a switch would
+/// not be seamless. The one switch happens at startup, under the splash screen.
+const CHANGE_FRAME_RATE_ALWAYS: i8 = 1;
 const HIGH_FRAME_RATE: f32 = 120.0;
 
 // Resolve an optional libandroid symbol at runtime.
@@ -218,7 +221,7 @@ fn request_high_frame_rate(window: &NativeWindow) {
                 native_window,
                 HIGH_FRAME_RATE,
                 DEFAULT_FRAME_RATE_COMPATIBILITY,
-                ONLY_IF_SEAMLESS,
+                CHANGE_FRAME_RATE_ALWAYS,
             )
         })
     } else if api_level >= 30 {
@@ -297,7 +300,7 @@ impl From<WindowAppearance> for gpui::WindowAppearance {
 /// These represent the areas of the screen occupied by system UI elements
 /// (status bar, navigation bar, camera notch, etc.) that the app content
 /// should avoid drawing into — or at least pad/account for.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SafeAreaInsets {
     /// Top inset in device pixels (status bar / camera notch).
     pub top: f32,
@@ -1119,7 +1122,17 @@ impl AndroidWindow {
             insets.left,
             insets.right,
         );
+        let changed = state.safe_area_insets != insets;
         state.safe_area_insets = insets;
+        drop(state);
+        // LOCAL PATCH: the surface keeps its size when only the insets
+        // change (keyboard opening or closing), so GPUI does not know to repaint: force
+        // the next frame and ask the loop for it, frames being drawn on demand.
+        if changed {
+            self.force_render_once
+                .store(true, std::sync::atomic::Ordering::Release);
+            super::frame_source::schedule_frame();
+        }
     }
 
     // ── state queries ─────────────────────────────────────────────────────────
@@ -1402,7 +1415,12 @@ impl AndroidWindow {
         // releases the window before the renderer creates its own surface.
         let surface = unsafe { instance.create_surface_unsafe(target) }
             .context("failed to create a probe surface")?;
-        gpui_wgpu::WgpuContext::new(instance, &surface, None)
+        let config = gpui_wgpu::WgpuSurfaceConfig {
+            size: gpui::size(gpui::DevicePixels(1), gpui::DevicePixels(1)),
+            transparent: false,
+            preferred_present_mode: None,
+        };
+        gpui_wgpu::WgpuContext::new(instance, &surface, &config, None)
     }
 }
 
@@ -1656,6 +1674,7 @@ impl PlatformWindow for AndroidPlatformWindow {
         let callback: Box<dyn FnMut(RequestFrameOptions)> = Box::new(move |options| {
             super::text_input::drain(&input_handler, &mut **input_callback.lock());
             callback(options);
+            super::text_input::reconcile(&input_handler);
         });
         // PlatformWindow gives us Box<dyn FnMut(...)> (not Send).
         // AndroidWindow::on_request_frame requires Send.  On Android the
@@ -1963,7 +1982,11 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        self.window.supports_subpixel_aa()
+        // LOCAL PATCH: grayscale text AA, as Android itself uses. Subpixel
+        // AA assumes a fixed RGB-stripe panel — phones rotate and many (OLED/PenTile) are
+        // not striped, so it fringed — and it costs an RGBA glyph atlas plus dual-source
+        // blending on every glyph, on a GPU that already had no headroom at 60 Hz.
+        false
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
@@ -2122,6 +2145,18 @@ impl FallbackAtlas {
 }
 
 impl PlatformAtlas for FallbackAtlas {
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        self.state.lock().tiles.retain(|key, _| !predicate(key));
+    }
+
+    fn texture_bytes(&self, _texture_id: gpui::AtlasTextureId) -> usize {
+        0
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        false
+    }
+
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
@@ -2497,3 +2532,4 @@ mod tests {
         assert_ne!(ids[1], ids[3]);
     }
 }
+

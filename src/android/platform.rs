@@ -1066,7 +1066,9 @@ impl AndroidPlatform {
     ///
     /// Useful in headless tests where there is no real ALooper.
     pub fn flush_main_thread_tasks(&self) {
-        self.state.lock().dispatcher.flush_main_thread_tasks();
+        // Not while holding `state`: tasks call back into the platform, which locks it again.
+        let dispatcher = self.state.lock().dispatcher.clone();
+        dispatcher.flush_main_thread_tasks();
     }
 }
 
@@ -1119,7 +1121,7 @@ impl Platform for AndroidPlatform {
     }
 
     fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
-        self.state.lock().text_system.clone()
+        Arc::new(RobotoFallback(self.state.lock().text_system.clone()))
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
@@ -1866,5 +1868,60 @@ mod tests {
     #[test]
     fn tick_no_panic() {
         headless().tick();
+    }
+}
+
+/// Android has none of the families in GPUI's fallback stack, so asking for a font that is
+/// not installed would panic. Answer with Roboto instead, as the platform itself does.
+struct RobotoFallback(Arc<CosmicTextSystem>);
+
+impl PlatformTextSystem for RobotoFallback {
+    fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+        self.0.add_fonts(fonts)
+    }
+    fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn gpui::MissingGlyphSink>>) {
+        self.0.set_missing_glyph_sink(sink)
+    }
+    fn all_font_names(&self) -> Vec<String> {
+        self.0.all_font_names()
+    }
+    fn font_id(&self, font: &gpui::Font) -> anyhow::Result<gpui::FontId> {
+        self.0.font_id(font).or_else(|_| {
+            self.0.font_id(&gpui::Font { family: "Roboto".into(), ..font.clone() })
+        })
+    }
+    fn prewarm_fonts(&self, font_ids: &[gpui::FontId]) {
+        self.0.prewarm_fonts(font_ids)
+    }
+    fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+        self.0.font_metrics(font_id)
+    }
+    fn typographic_bounds(&self, font_id: gpui::FontId, glyph_id: gpui::GlyphId) -> anyhow::Result<gpui::Bounds<f32>> {
+        self.0.typographic_bounds(font_id, glyph_id)
+    }
+    fn advance(&self, font_id: gpui::FontId, glyph_id: gpui::GlyphId) -> anyhow::Result<gpui::Size<f32>> {
+        self.0.advance(font_id, glyph_id)
+    }
+    fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+        self.0.glyph_for_char(font_id, ch)
+    }
+    fn glyph_raster_bounds(&self, params: &gpui::RenderGlyphParams) -> anyhow::Result<gpui::Bounds<gpui::DevicePixels>> {
+        self.0.glyph_raster_bounds(params)
+    }
+    fn rasterize_glyph(
+        &self,
+        params: &gpui::RenderGlyphParams,
+        bounds: gpui::Bounds<gpui::DevicePixels>,
+    ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+        self.0.rasterize_glyph(params, bounds)
+    }
+    fn layout_line(&self, text: &str, font_size: gpui::Pixels, runs: &[gpui::FontRun]) -> gpui::LineLayout {
+        self.0.layout_line(text, font_size, runs)
+    }
+    fn recommended_rendering_mode(&self, font_id: gpui::FontId, font_size: gpui::Pixels) -> gpui::TextRenderingMode {
+        self.0.recommended_rendering_mode(font_id, font_size)
+    }
+    fn glyph_dilation_for_color(&self, color: gpui::Hsla) -> u8 {
+        self.0.glyph_dilation_for_color(color)
     }
 }
